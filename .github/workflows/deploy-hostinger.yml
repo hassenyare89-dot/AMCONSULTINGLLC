@@ -139,7 +139,7 @@ jobs:
           printf '%s\n' "${{ secrets.HOSTINGER_HOST_KEY }}" > ~/.ssh/known_hosts
           chmod 600 ~/.ssh/known_hosts
 
-      # The deploy private key belongs to the `deploy` user on the VPS.
+      # The deploy private key belongs to the `amcms-deploy` user on the VPS.
       # It is NOT the root key. See docs/GITHUB_ACTIONS_SETUP.md.
       - name: Install deploy SSH key
         run: |
@@ -160,7 +160,7 @@ jobs:
             -o StrictHostKeyChecking=yes \
             -o BatchMode=yes \
             -o ConnectTimeout=30 \
-            "deploy@${VPS_IP}" \
+            "amcms-deploy@${VPS_IP}" \
             "/opt/amconsultingllc/deploy/deploy-vps.sh '${TARGET_IMAGE}' '${GH_ACTOR}' '${GHCR_TOKEN}'"
 
       - name: Confirm deployment

@@ -23,7 +23,7 @@ Internet ─── 80/443 ──▶ builderstech-caddy-1 (shared reverse proxy)
 
 **Docker Compose project name:** `amconsultingllc`
 **Compose file on VPS:** `/opt/amconsultingllc/docker-compose.hostinger.yml`
-**Environment file:** `/opt/amconsultingllc/.env` (600, owned by deploy)
+**Environment file:** `/opt/amconsultingllc/.env` (600, owned by amcms-deploy)
 
 ---
 
@@ -52,12 +52,14 @@ ssh -i ~/.ssh/hostinger_vps root@2.25.102.244 'bash /tmp/setup-hostinger.sh'
 ```
 
 What the script does:
-1. Creates the `deploy` Linux user and adds it to the `docker` group
-2. Clones the repository to `/opt/amconsultingllc`
-3. Creates the `amcms_proxy` Docker network
-4. Connects `builderstech-caddy-1` to `amcms_proxy`
-5. Appends AMCMS site blocks to `/opt/builderstech/Caddyfile`
-6. Validates and hot-reloads Caddy (zero downtime, BuildersTech unaffected)
+1. Creates the `amcms-deploy` Linux user — **no Docker group membership**
+2. Installs the root-owned deploy wrapper to `/usr/local/bin/amcms-deploy-run`
+3. Grants `amcms-deploy` NOPASSWD sudo for that wrapper only (sudoers drop-in)
+4. Clones the repository to `/opt/amconsultingllc`
+5. Creates the `amcms_proxy` Docker network
+6. Connects `builderstech-caddy-1` to `amcms_proxy`
+7. Shows the Caddyfile diff, then appends AMCMS site blocks to `/opt/builderstech/Caddyfile`
+8. Validates and hot-reloads Caddy (zero downtime, BuildersTech unaffected)
 
 > **Caddy hot-reload** (`caddy reload`) applies configuration changes without
 > interrupting existing connections. BuildersTech continues serving normally.
@@ -70,7 +72,7 @@ After running the setup script, add the GitHub Actions public key to the deploy 
 
 ```bash
 ssh -i ~/.ssh/hostinger_vps root@2.25.102.244
-nano /home/deploy/.ssh/authorized_keys
+nano /home/amcms-deploy/.ssh/authorized_keys
 # Paste the ED25519 public key you generated in GITHUB_ACTIONS_SETUP.md
 ```
 
@@ -90,7 +92,7 @@ ssh -i ~/.ssh/hostinger_vps root@2.25.102.244
 cd /opt/amconsultingllc
 cp .env.example .env
 chmod 600 .env
-chown deploy:deploy .env
+chown amcms-deploy:amcms-deploy .env
 
 # Generate secrets (run once per secret):
 openssl rand -base64 48 | tr -d '\n/+=' ; echo
@@ -113,7 +115,7 @@ The first deployment requires manual approval via the GitHub `production-hosting
 
 GitHub Actions will:
 - Build the Docker image with Bun/Nitro → push to GHCR
-- SSH to the VPS as `deploy` and run `deploy/deploy-vps.sh`
+- SSH to the VPS as `amcms-deploy` and run `deploy/deploy-vps.sh`
 - Pull the image, start containers, wait for health check
 
 ---

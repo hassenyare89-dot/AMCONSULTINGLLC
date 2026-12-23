@@ -36,19 +36,19 @@ This creates:
 
 ```bash
 ssh -i ~/.ssh/hostinger_vps root@2.25.102.244 \
-  "cat >> /home/deploy/.ssh/authorized_keys" \
+  "cat >> /home/amcms-deploy/.ssh/authorized_keys" \
   < ~/.ssh/amcms_deploy_key.pub
 ```
 
 Verify it was added:
 ```bash
 ssh -i ~/.ssh/hostinger_vps root@2.25.102.244 \
-  "cat /home/deploy/.ssh/authorized_keys"
+  "cat /home/amcms-deploy/.ssh/authorized_keys"
 ```
 
 Test connectivity (should succeed without a password):
 ```bash
-ssh -i ~/.ssh/amcms_deploy_key -o BatchMode=yes deploy@2.25.102.244 echo "deploy SSH OK"
+ssh -i ~/.ssh/amcms_deploy_key -o BatchMode=yes amcms-deploy@2.25.102.244 echo "deploy SSH OK"
 ```
 
 ---
@@ -124,8 +124,11 @@ directly in `/opt/amconsultingllc/.env` on the VPS. They are never stored in Git
 2. Name: `production-hostinger`
 3. Under **Deployment protection rules**:
    - Enable **Required reviewers**
-   - Add yourself (`hassenyare89` or your GitHub username)
-   - This requires manual approval for every deployment initially
+   - Add yourself (`hassenyare89-dot` or your GitHub username)
+   - This requires manual approval for every deployment
+
+The manual approval gate is on the `deploy` job only. The image build runs
+automatically; you review and approve before anything reaches the VPS.
 
 After the first deployment is verified and stable, you can remove the reviewer
 requirement for automatic future deploys. Leave it in place if you prefer to review
@@ -133,7 +136,28 @@ every deployment.
 
 ---
 
-## 7. Make the GHCR package public (optional, simplifies pull auth)
+## 7. Security note — no Docker group membership
+
+The `amcms-deploy` Linux user is **not** a member of the `docker` group. Docker
+group membership is equivalent to unrestricted root access and must be avoided.
+
+Instead, a root-owned wrapper script (`/usr/local/bin/amcms-deploy-run`) is
+installed by `setup-hostinger.sh`. The `amcms-deploy` user is granted NOPASSWD
+sudo permission for that one script only via `/etc/sudoers.d/amcms-deploy`:
+
+```
+amcms-deploy ALL=(root) NOPASSWD: /usr/local/bin/amcms-deploy-run
+```
+
+The wrapper:
+- Accepts only six sub-commands (`pull`, `ghcr-login`, `compose-up`, `compose-up-app`, `compose-logs`, `inspect-health`)
+- Validates the image tag against a strict regex (`ghcr.io/<owner>/amconsultingllc:app-<sha>`)
+- Rejects any argument containing shell metacharacters
+- Is restricted to the `amconsultingllc` Compose project — it cannot touch BuildersTech
+
+---
+
+## 8. Make the GHCR package public (optional, simplifies pull auth)
 
 If the repository is public or you prefer not to manage GHCR credentials:
 
@@ -141,11 +165,11 @@ If the repository is public or you prefer not to manage GHCR credentials:
 2. **Package settings → Change visibility → Public**
 
 If public, remove the GHCR_PULL_TOKEN from the deploy script (edit `deploy/deploy-vps.sh`
-to skip the `docker login` step) and from GitHub Secrets.
+to skip the GHCR login call) and from GitHub Secrets.
 
 ---
 
-## 8. Verify the CI workflow
+## 9. Verify the CI workflow
 
 Before the first deploy, make sure CI passes:
 
@@ -157,16 +181,13 @@ gh run view $(gh run list --workflow=ci.yml --limit=1 --json databaseId -q '.[0]
 
 ---
 
-## 9. Trigger the first deployment
+## 10. Trigger the first deployment
 
-```bash
-# Option A: Merge the feature/hostinger-deployment branch to main
-gh pr create --title "feat: Hostinger VPS deployment configuration" \
-  --body "Adds docker-compose.hostinger.yml, GitHub Actions deploy workflow, and documentation."
-
-# Option B: Push directly to main (if no PR protection)
-git checkout main && git merge feature/hostinger-deployment && git push
-```
+Merge the `feature/hostinger-deployment` PR into main. GitHub Actions will:
+1. Run CI
+2. On CI success, trigger the deploy workflow
+3. Pause at the `deploy` job for manual approval (`production-hostinger` environment)
+4. After approval, SSH to the VPS as `amcms-deploy` and run `deploy-vps.sh`
 
 Go to **GitHub → Actions → Deploy — Hostinger VPS** and approve the deployment.
 
@@ -176,7 +197,7 @@ Go to **GitHub → Actions → Deploy — Hostinger VPS** and approve the deploy
 
 | Secret | Rotation procedure |
 |---|---|
-| `HOSTINGER_DEPLOY_KEY` | Generate new key pair → update VPS authorized_keys → update GitHub Secret → remove old key |
+| `HOSTINGER_DEPLOY_KEY` | Generate new key pair → update `/home/amcms-deploy/.ssh/authorized_keys` → update GitHub Secret → remove old key |
 | `GHCR_PULL_TOKEN` | Generate new PAT → update GitHub Secret → revoke old PAT |
 | VPS `AUTH_SECRET` | Rotates MFA enrolments — all staff must re-enrol TOTP. Update in `.env` and restart app. |
 | VPS database passwords | Update `.env`, recreate DB user password, restart app and scheduler. |
@@ -191,14 +212,17 @@ The VPS host key has changed. Verify you are connecting to the correct server
 
 **"Permission denied (publickey)"**
 Check that `HOSTINGER_DEPLOY_KEY` is the private key (starts with `-----BEGIN OPENSSH PRIVATE KEY-----`)
-and that the matching public key is in `/home/deploy/.ssh/authorized_keys`.
+and that the matching public key is in `/home/amcms-deploy/.ssh/authorized_keys`.
 
 **"image not found" or "denied"**
 Check `GHCR_PULL_TOKEN` has `read:packages` permission and is not expired.
 
+**"wrapper: REJECTED"**
+The image tag did not match `ghcr.io/<owner>/amconsultingllc:app-<sha>`. Check the
+`image_tag` input on a manual dispatch, or the `Resolve image reference` step output.
+
 **Health check timeout**
 Check container logs on the VPS:
 ```bash
-docker compose -f /opt/amconsultingllc/docker-compose.hostinger.yml \
-  --env-file /opt/amconsultingllc/.env -p amconsultingllc logs app
+sudo /usr/local/bin/amcms-deploy-run compose-logs
 ```
