@@ -94,7 +94,8 @@ describe("invitationEmail", () => {
       activationLink: link,
       siteOrigin: "https://amconsultingllc.net",
     });
-    expect(html).toContain(link);
+    // In HTML the & in the query string is encoded as &amp; inside the href attribute
+    expect(html).toContain(link.replace(/&/g, "&amp;"));
     expect(text).toContain(link);
   });
 
