@@ -45,3 +45,6 @@ playwright-report/
 .scripts/
 .env
 backups/
+
+# VPS deployment runtime artifacts (never commit these)
+.previous_image

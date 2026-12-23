@@ -1,0 +1,178 @@
+name: Deploy — Hostinger VPS
+
+# Triggers:
+#   • Automatic: after CI passes on main (workflow_run)
+#   • Manual:    workflow_dispatch (for rollback or forced redeploy)
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: >
+          Full image tag to deploy, e.g.
+          ghcr.io/hassenyare89-dot/amconsultingllc:app-abc1234.
+          Leave blank to build and deploy from HEAD.
+        required: false
+        default: ""
+
+# Prevent two production deployments from running in parallel.
+# cancel-in-progress: false ensures a running deploy always finishes.
+concurrency:
+  group: production-hostinger
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write  # push images to GHCR
+
+jobs:
+  # ── Guard ─────────────────────────────────────────────────────────────────
+  # Only proceed if triggered manually OR if the upstream CI workflow succeeded.
+  gate:
+    name: CI gate
+    runs-on: ubuntu-latest
+    if: >
+      github.event_name == 'workflow_dispatch' ||
+      github.event.workflow_run.conclusion == 'success'
+    steps:
+      - name: CI passed
+        run: echo "CI gate passed — proceeding to build and deploy."
+
+  # ── Build & push ─────────────────────────────────────────────────────────
+  build:
+    name: Build & push image
+    runs-on: ubuntu-latest
+    needs: gate
+    # No environment gate here — building an image is non-destructive.
+    # The production environment approval gate is on the `deploy` job below.
+    outputs:
+      image: ${{ steps.image-ref.outputs.image }}
+      sha: ${{ steps.sha.outputs.short }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # For workflow_run, check out the commit that triggered CI, not HEAD.
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
+
+      - name: Short SHA
+        id: sha
+        run: echo "short=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+
+      # Use a precomputed image_tag from workflow_dispatch if supplied.
+      - name: Resolve image reference
+        id: image-ref
+        env:
+          MANUAL_TAG: ${{ github.event.inputs.image_tag }}
+          SHORT_SHA: ${{ steps.sha.outputs.short }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          # Lowercase owner — GHCR requires lowercase registry paths.
+          OWNER_LC="${OWNER,,}"
+          BASE="ghcr.io/${OWNER_LC}/amconsultingllc"
+          if [ -n "$MANUAL_TAG" ]; then
+            echo "image=$MANUAL_TAG"   >> "$GITHUB_OUTPUT"
+            echo "base=$BASE"          >> "$GITHUB_OUTPUT"
+            echo "skip_build=true"     >> "$GITHUB_OUTPUT"
+          else
+            echo "image=${BASE}:app-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+            echo "base=$BASE"                     >> "$GITHUB_OUTPUT"
+            echo "skip_build=false"               >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Docker Buildx
+        if: steps.image-ref.outputs.skip_build != 'true'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        if: steps.image-ref.outputs.skip_build != 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        if: steps.image-ref.outputs.skip_build != 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          # Tag with both the commit SHA (immutable) and app-latest (convenient).
+          tags: |
+            ${{ steps.image-ref.outputs.image }}
+            ${{ steps.image-ref.outputs.base }}:app-latest
+          build-args: |
+            VITE_PUBLIC_SITE_URL=https://amconsultingllc.net
+            VITE_TURNSTILE_SITE_KEY=${{ secrets.VITE_TURNSTILE_SITE_KEY }}
+            VITE_GOOGLE_MAPS_API_KEY=${{ secrets.VITE_GOOGLE_MAPS_API_KEY }}
+          # GitHub Actions cache speeds up repeat builds significantly.
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: false
+
+  # ── Deploy ───────────────────────────────────────────────────────────────
+  deploy:
+    name: Deploy to production
+    runs-on: ubuntu-latest
+    needs: build
+    environment: production-hostinger
+    env:
+      TARGET_IMAGE: ${{ needs.build.outputs.image }}
+    steps:
+      - name: Checkout (for deploy scripts)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+
+      # Verify we are connecting to the correct server and not a spoofed host.
+      # HOSTINGER_HOST_KEY must contain the exact known_hosts line, e.g.:
+      #   2.25.102.244 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGSTp2...
+      - name: Configure SSH known_hosts
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "${{ secrets.HOSTINGER_HOST_KEY }}" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+
+      # The deploy private key belongs to the `deploy` user on the VPS.
+      # It is NOT the root key. See docs/GITHUB_ACTIONS_SETUP.md.
+      - name: Install deploy SSH key
+        run: |
+          printf '%s\n' "${{ secrets.HOSTINGER_DEPLOY_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+
+      # Run the deployment script on the VPS.
+      # The GHCR_TOKEN (PAT with read:packages) is passed as an argument so the
+      # VPS can pull the private image without storing credentials long-term.
+      - name: Deploy on VPS
+        env:
+          VPS_IP: ${{ secrets.HOSTINGER_VPS_IP }}
+          GHCR_TOKEN: ${{ secrets.GHCR_PULL_TOKEN }}
+          GH_ACTOR: ${{ github.actor }}
+        run: |
+          ssh \
+            -i ~/.ssh/deploy_key \
+            -o StrictHostKeyChecking=yes \
+            -o BatchMode=yes \
+            -o ConnectTimeout=30 \
+            "deploy@${VPS_IP}" \
+            "/opt/amconsultingllc/deploy/deploy-vps.sh '${TARGET_IMAGE}' '${GH_ACTOR}' '${GHCR_TOKEN}'"
+
+      - name: Confirm deployment
+        run: |
+          echo "Deployed image: $TARGET_IMAGE"
+          echo "Commit SHA:     ${{ needs.build.outputs.sha }}"
+          echo "Triggered by:   ${{ github.actor }}"
+          echo ""
+          echo "Check the live site: https://amconsultingllc.net"
+          echo "Health endpoint:     https://amconsultingllc.net/api/health"
+
+      # Clean up the deploy key from the runner's filesystem.
+      - name: Remove deploy key
+        if: always()
+        run: rm -f ~/.ssh/deploy_key

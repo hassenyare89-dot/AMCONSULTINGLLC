@@ -1,0 +1,16 @@
+# Force LF line endings on all shell scripts and deploy configs, regardless of
+# a contributor's core.autocrlf setting. These files are executed on Linux.
+*.sh        eol=lf
+Caddyfile   eol=lf
+Caddyfile.* eol=lf
+
+# YAML, JSON, Markdown — normalize to LF in the repo; each checkout gets
+# whatever the platform prefers.
+*.yml       text
+*.yaml      text
+*.json      text
+*.md        text
+*.ts        text
+*.tsx       text
+*.mjs       text
+*.sql       text

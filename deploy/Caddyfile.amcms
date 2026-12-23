@@ -1,0 +1,80 @@
+# AM Consulting LLC — additional site blocks for the shared BuildersTech Caddy.
+#
+# This file is NOT used as a standalone Caddyfile. Its content is appended to
+# /opt/builderstech/Caddyfile on the production VPS (see HOSTINGER_DEPLOYMENT.md).
+#
+# The app container is reachable as amconsultingllc-app-1:3000 via the shared
+# amcms_proxy Docker network that the Caddy container is connected to.
+#
+# After appending and reloading, verify with:
+#   docker exec builderstech-caddy-1 caddy validate --config /etc/caddy/Caddyfile
+#   docker exec builderstech-caddy-1 caddy reload --config /etc/caddy/Caddyfile
+
+www.amconsultingllc.net {
+	redir https://amconsultingllc.net{uri} permanent
+}
+
+amconsultingllc.net {
+	# ACME / Let's Encrypt account email for certificate expiry notices.
+	tls info@amconsultingllc.net
+
+	encode zstd gzip
+
+	# Uploads are capped at 105 MB by the app; keep the proxy limit just above.
+	request_body {
+		max_size 110MB
+	}
+
+	header {
+		Strict-Transport-Security "max-age=63072000; includeSubDomains; preload"
+		X-Content-Type-Options nosniff
+		X-Frame-Options SAMEORIGIN
+		Referrer-Policy strict-origin-when-cross-origin
+		Permissions-Policy "geolocation=(), microphone=(), camera=(), payment=(), usb=(), interest-cohort=()"
+		Cross-Origin-Opener-Policy same-origin
+		-Server
+		-X-Powered-By
+	}
+
+	# Admin panel: never cached by intermediaries, always noindex.
+	@admin path /admin*
+	header @admin {
+		Cache-Control "no-store, no-cache, must-revalidate, private"
+		X-Robots-Tag "noindex, nofollow"
+	}
+
+	# API responses must never be served from cache.
+	@api path /api/*
+	header @api Cache-Control "no-store"
+
+	# Cron endpoint is for the internal scheduler only. Block from internet.
+	@cron path /api/cron/*
+	respond @cron 404
+
+	# Static media served with long-lived cache-control headers.
+	# Requires the amconsultingllc public/media directory to be mounted into Caddy.
+	# See HOSTINGER_DEPLOYMENT.md § Media serving for the optional optimisation.
+	# Without the mount, /media/* falls through to reverse_proxy below (functional
+	# but without server-side byte-range optimisation for the hero video).
+
+	reverse_proxy amconsultingllc-app-1:3000 {
+		# Forward scheme and host so the app can build canonical URLs and cookies.
+		header_up X-Forwarded-Proto {scheme}
+		header_up X-Forwarded-Host {host}
+		header_up X-Real-IP {remote_host}
+	}
+
+	log {
+		output stdout
+		format filter {
+			wrap console
+			fields {
+				# Strip query strings from /api/* paths in logs (may contain form data).
+				request>uri query {
+					delete q
+					delete email
+				}
+			}
+		}
+	}
+}
