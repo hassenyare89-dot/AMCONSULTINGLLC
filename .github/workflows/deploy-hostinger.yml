@@ -130,13 +130,16 @@ jobs:
       # GHCR_TOKEN is piped via stdin — it never appears in process arguments,
       # SSH command strings, or server-side logs. The deploy script reads it from
       # stdin when a GHCR username is provided.
+      # printf '%s\n' (with newline) is required: the VPS-side IFS= read -r stops
+      # at a newline; without one it has to wait for EOF, which can race with the
+      # SSH channel teardown on some OpenSSH versions.
       - name: Deploy on VPS
         env:
           VPS_IP: ${{ secrets.HOSTINGER_VPS_IP }}
           GHCR_TOKEN: ${{ secrets.GHCR_PULL_TOKEN }}
           GH_ACTOR: ${{ github.actor }}
         run: |
-          printf '%s' "$GHCR_TOKEN" | ssh \
+          printf '%s\n' "$GHCR_TOKEN" | ssh \
             -i ~/.ssh/deploy_key \
             -o StrictHostKeyChecking=yes \
             -o BatchMode=yes \

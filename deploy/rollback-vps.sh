@@ -11,7 +11,7 @@
 # GHCR authentication (only needed if the target image is not in Docker cache):
 #   The image is usually cached from the last deploy. If you need to pull it fresh,
 #   pipe your classic PAT (read:packages) via stdin:
-#     printf '%s' "YOUR_CLASSIC_PAT" | \
+#     printf '%s\n' "YOUR_CLASSIC_PAT" | \
 #       sudo /usr/local/bin/amcms-deploy-run ghcr-login YOUR_GITHUB_USERNAME
 #   Then run this script normally.
 #
@@ -23,7 +23,6 @@ set -euo pipefail
 WRAPPER="sudo /usr/local/bin/amcms-deploy-run"
 DEPLOY_DIR="/opt/amconsultingllc"
 PREV_IMAGE_FILE="$DEPLOY_DIR/.previous_image"
-ENV_FILE="$DEPLOY_DIR/.env"
 
 if [ -n "${1:-}" ]; then
   TARGET_IMAGE="$1"
@@ -47,12 +46,10 @@ echo "[rollback] Are you sure? Type 'rollback' to continue."
 read -r answer
 [ "$answer" = "rollback" ] || { echo "Aborted."; exit 0; }
 
-# Update APP_IMAGE in .env (file write as amcms-deploy who owns the file).
-if grep -q "^APP_IMAGE=" "$ENV_FILE"; then
-  sed -i "s|^APP_IMAGE=.*|APP_IMAGE=$TARGET_IMAGE|" "$ENV_FILE"
-else
-  echo "APP_IMAGE=$TARGET_IMAGE" >> "$ENV_FILE"
-fi
+# Update APP_IMAGE via wrapper (runs as root) — sed -i needs write access to the
+# parent directory for a temp file; amcms-deploy cannot write to root-owned /opt/amconsultingllc.
+echo "[rollback] Updating APP_IMAGE via wrapper..."
+$WRAPPER set-app-image "$TARGET_IMAGE"
 
 echo "[rollback] Pulling image $TARGET_IMAGE via wrapper..."
 $WRAPPER pull "$TARGET_IMAGE"

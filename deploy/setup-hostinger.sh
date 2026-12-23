@@ -29,7 +29,27 @@ set -euo pipefail
 
 DEPLOY_USER="amcms-deploy"
 DEPLOY_DIR="/opt/amconsultingllc"
-REPO_URL="https://github.com/hassenyare89-dot/AMCONSULTINGLLC.git"
+
+# Branch to clone and sync. Defaults to main (the branch that should be used
+# in production after PR #16 is merged). Override for pre-merge testing:
+#   DEPLOY_BRANCH=feature/hostinger-deployment bash setup-hostinger.sh
+DEPLOY_BRANCH="${DEPLOY_BRANCH:-main}"
+
+# HTTPS clone URL. For a PUBLIC repository no token is needed.
+# For a PRIVATE repository, set GITHUB_READ_TOKEN to a classic PAT with
+# repo (read) scope before running this script:
+#   GITHUB_READ_TOKEN=ghp_... bash setup-hostinger.sh
+# The token is embedded in the remote URL and stored in git's credential
+# store; it is NOT written to any file in the repository.
+REPO_OWNER="hassenyare89-dot"
+REPO_NAME="AMCONSULTINGLLC"
+if [ -n "${GITHUB_READ_TOKEN:-}" ]; then
+  REPO_URL="https://${GITHUB_READ_TOKEN}@github.com/${REPO_OWNER}/${REPO_NAME}.git"
+  REPO_URL_DISPLAY="https://<token>@github.com/${REPO_OWNER}/${REPO_NAME}.git"
+else
+  REPO_URL="https://github.com/${REPO_OWNER}/${REPO_NAME}.git"
+  REPO_URL_DISPLAY="$REPO_URL"
+fi
 CADDY_CONTAINER="builderstech-caddy-1"
 BT_CADDYFILE="/opt/builderstech/Caddyfile"
 AMCMS_CADDY_BLOCKS="$DEPLOY_DIR/deploy/Caddyfile.amcms"
@@ -72,12 +92,25 @@ echo "    /home/$DEPLOY_USER/.ssh/authorized_keys"
 echo ""
 echo "[2/10] Setting up $DEPLOY_DIR ..."
 if [ -d "$DEPLOY_DIR/.git" ]; then
-  echo "  Repo already cloned — syncing via wrapper (or manually: git -C $DEPLOY_DIR pull)"
-  # On re-run, root already owns the dir; just re-apply permissions below.
+  echo "  Repo already cloned — re-applying permissions (re-run is idempotent)"
+  # On re-run, root already owns the dir; permissions are re-applied below.
 else
-  echo "  Cloning repository as root..."
-  git clone "$REPO_URL" "$DEPLOY_DIR"
-  echo "  Cloned to $DEPLOY_DIR"
+  echo "  Cloning $REPO_URL_DISPLAY (branch: $DEPLOY_BRANCH) as root..."
+  git clone --branch "$DEPLOY_BRANCH" --single-branch "$REPO_URL" "$DEPLOY_DIR"
+  # If token was embedded in URL, replace remote URL with clean HTTPS URL so
+  # the token is not stored in .git/config in plaintext.
+  if [ -n "${GITHUB_READ_TOKEN:-}" ]; then
+    git -C "$DEPLOY_DIR" remote set-url origin \
+      "https://github.com/${REPO_OWNER}/${REPO_NAME}.git"
+    # Store token in git credential store for future fetch/pull operations.
+    git config --global credential.helper store
+    printf 'https://%s:%s@github.com\n' \
+      "$REPO_OWNER" "$GITHUB_READ_TOKEN" \
+      >> /root/.git-credentials
+    chmod 600 /root/.git-credentials
+    echo "  Remote URL cleaned; token stored in /root/.git-credentials (chmod 600)"
+  fi
+  echo "  Cloned to $DEPLOY_DIR (branch: $DEPLOY_BRANCH)"
 fi
 
 # Root owns the entire repository tree.
@@ -114,6 +147,14 @@ cp "$WRAPPER_SRC" "$WRAPPER_DEST"
 chown root:root "$WRAPPER_DEST"
 chmod 755 "$WRAPPER_DEST"
 echo "  Installed $WRAPPER_DEST (owner root:root, mode 755)"
+# Verify the installed copy is from the branch that was cloned.
+INSTALLED_SHA=$(sha256sum "$WRAPPER_DEST" | cut -d' ' -f1)
+SOURCE_SHA=$(sha256sum "$WRAPPER_SRC"  | cut -d' ' -f1)
+if [ "$INSTALLED_SHA" != "$SOURCE_SHA" ]; then
+  echo "  ERROR: sha256 mismatch — installed wrapper does not match source" >&2
+  exit 1
+fi
+echo "  sha256 verified: wrapper matches source from branch '$DEPLOY_BRANCH'"
 
 # ── 4. Sudoers drop-in ───────────────────────────────────────────────────────
 echo ""
