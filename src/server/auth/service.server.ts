@@ -18,7 +18,7 @@ import { generateSecret, otpauthUri, verifyTotp } from "./totp";
  */
 const SESSION_HOURS = 12;
 const RESET_MINUTES = 60;
-const INVITE_DAYS = 7;
+const INVITE_HOURS = 24;
 
 export type SessionClaims = {
   sub: string;
@@ -385,17 +385,24 @@ export async function completeToken(ip: string, body: unknown) {
 }
 
 // ---- staff provisioning (called by authorised admin services) --------------------------
-/** Creates the auth user if needed and returns its id plus a one-time invite link. */
+/** Creates the auth user if needed and returns its id plus a one-time invite link (24 h TTL). */
 export async function createInvite(
   email: string,
   request?: Request,
 ): Promise<{ userId: string; link: string; created: boolean }> {
   const normalized = email.trim().toLowerCase();
-  const existing = await query<{ id: string }>(
-    "SELECT id FROM auth.users WHERE lower(email) = $1",
+  const existing = await query<{ id: string; email_verified_at: string | null; password_hash: string | null }>(
+    "SELECT id, email_verified_at, password_hash FROM auth.users WHERE lower(email) = $1",
     [normalized],
   );
-  let userId = existing.rows[0]?.id;
+  const existingUser = existing.rows[0];
+  // Guard: never re-invite a fully active account (email verified + password set).
+  if (existingUser?.email_verified_at && existingUser?.password_hash)
+    throw new AppError(
+      "CONFLICT",
+      "This user already has an active account. Use Manage to update their roles or access.",
+    );
+  let userId = existingUser?.id;
   const created = !userId;
   if (!userId)
     userId = (
@@ -403,12 +410,20 @@ export async function createInvite(
         normalized,
       ])
     ).rows[0].id;
-  const token = await issueToken(userId, "invite", INVITE_DAYS * 24 * 60);
+  const token = await issueToken(userId, "invite", INVITE_HOURS * 60);
   return {
     userId,
     created,
     link: `${siteUrl(request)}/auth/update-password?token=${encodeURIComponent(token)}&invite=yes`,
   };
+}
+
+/** Revokes any pending invite for this user without issuing a new one. */
+export async function revokeInvite(userId: string): Promise<void> {
+  await query(
+    "UPDATE auth.one_time_tokens SET used_at = now() WHERE user_id = $1 AND purpose = 'invite' AND used_at IS NULL",
+    [userId],
+  );
 }
 
 export async function authUserEmail(userId: string): Promise<string | null> {
