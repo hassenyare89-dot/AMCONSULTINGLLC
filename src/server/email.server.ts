@@ -13,6 +13,7 @@ export async function sendEmail(opts: {
   to: string;
   subject: string;
   html: string;
+  text?: string;
   replyTo?: string;
   template: string;
   relatedType?: string;
@@ -31,6 +32,7 @@ export async function sendEmail(opts: {
           to: [opts.to],
           subject: opts.subject,
           html: opts.html,
+          ...(opts.text ? { text: opts.text } : {}),
           ...(opts.replyTo ? { reply_to: opts.replyTo } : {}),
         }),
       });
@@ -68,7 +70,14 @@ export async function sendEmail(opts: {
   return result;
 }
 
-const BRAND = { navy: "#072A6C", green: "#0DAA77", name: "AM Consulting &amp; Hauling" };
+const BRAND = {
+  navy: "#072A6C",
+  green: "#0DAA77",
+  name: "AM Consulting &amp; Hauling",
+  address: "5300 Memorial Dr. Unit 103C, Stone Mountain, GA 30083",
+  email: "info@amconsultingllc.net",
+  phone: "(404) 555-0100",
+};
 
 export function siteUrl(request?: Request): string {
   const configured = env.publicSiteUrl();
@@ -84,20 +93,87 @@ export function siteUrl(request?: Request): string {
 export function emailLayout(
   title: string,
   bodyHtml: string,
-  opts: { footerNote?: string } = {},
+  opts: { footerNote?: string; logoUrl?: string } = {},
 ): string {
-  return `<!doctype html><html><body style="margin:0;background:#F4F7FB">
-  <div style="font-family:Inter,Arial,sans-serif;max-width:600px;margin:0 auto;background:#ffffff;color:#1F2937">
-    <div style="background:${BRAND.navy};padding:20px 24px"><span style="color:#fff;font-weight:700;font-size:18px">${BRAND.name}</span></div>
-    <div style="padding:28px 24px">
-      <h1 style="color:${BRAND.navy};font-size:20px;margin:0 0 16px">${title}</h1>
-      ${bodyHtml}
-    </div>
-    <div style="padding:16px 24px;border-top:1px solid #E5E7EB;font-size:12px;color:#6B7280">
-      ${opts.footerNote ? `<p style="margin:0 0 8px">${opts.footerNote}</p>` : ""}
-      <p style="margin:0">${BRAND.name} · 5300 Memorial Dr. Unit 103C, Stone Mountain, GA 30083 · <a href="mailto:info@amconsultingllc.net" style="color:${BRAND.navy}">info@amconsultingllc.net</a></p>
-    </div>
-  </div></body></html>`;
+  const logoBlock = opts.logoUrl
+    ? `<img src="${e(opts.logoUrl)}" alt="${BRAND.name}" width="180" style="display:block;height:auto;max-width:180px" />`
+    : `<span style="color:#fff;font-weight:700;font-size:18px;letter-spacing:-0.3px">${BRAND.name}</span>`;
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title></head>
+<body style="margin:0;padding:0;background:#F4F7FB">
+<table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="background:#F4F7FB">
+<tr><td align="center" style="padding:24px 16px">
+<table role="presentation" cellpadding="0" cellspacing="0" width="600" style="max-width:600px;width:100%;background:#ffffff;border-radius:8px;overflow:hidden;font-family:Inter,Arial,sans-serif;color:#1F2937">
+  <tr><td style="background:${BRAND.navy};padding:20px 28px">${logoBlock}</td></tr>
+  <tr><td style="padding:32px 28px">
+    <h1 style="color:${BRAND.navy};font-size:22px;font-weight:700;margin:0 0 20px;line-height:1.3">${title}</h1>
+    ${bodyHtml}
+  </td></tr>
+  <tr><td style="padding:20px 28px;border-top:1px solid #E5E7EB;background:#F9FAFB;font-size:12px;color:#6B7280">
+    ${opts.footerNote ? `<p style="margin:0 0 10px">${opts.footerNote}</p>` : ""}
+    <p style="margin:0 0 4px"><strong style="color:#374151">${BRAND.name}</strong></p>
+    <p style="margin:0 0 4px">${BRAND.address}</p>
+    <p style="margin:0"><a href="mailto:${BRAND.email}" style="color:${BRAND.navy};text-decoration:none">${BRAND.email}</a></p>
+  </td></tr>
+</table>
+</td></tr>
+</table>
+</body></html>`;
+}
+
+/**
+ * Professional invitation email with AM Consulting LLC branding.
+ * Sent when an admin invites a staff member.
+ */
+export function invitationEmail(opts: {
+  recipientName: string | null;
+  roles: string[];
+  activationLink: string;
+  siteOrigin: string;
+}): { html: string; text: string } {
+  const greeting = opts.recipientName ? `Hi ${e(opts.recipientName)},` : "Hi,";
+  const roleList = opts.roles.length
+    ? opts.roles.join(", ")
+    : "Staff";
+  const logoUrl = `${opts.siteOrigin}/media/am-consulting-logo-transparent.png`;
+
+  const html = emailLayout(
+    "You've been invited to AMCMS",
+    `<p style="color:#374151;margin:0 0 16px;font-size:15px">${greeting}</p>
+     <p style="color:#374151;margin:0 0 16px;font-size:15px">You have been invited to access the <strong>AM Consulting &amp; Hauling</strong> management system (AMCMS) with the following role:</p>
+     <table role="presentation" cellpadding="0" cellspacing="0" style="margin:0 0 20px">
+       <tr><td style="background:#F0F4FF;border-left:3px solid ${BRAND.navy};padding:10px 16px;border-radius:0 4px 4px 0;font-size:14px;color:${BRAND.navy};font-weight:600">${e(roleList)}</td></tr>
+     </table>
+     <p style="color:#374151;margin:0 0 24px;font-size:15px">Click the button below to verify your email address, create your password, and set up two-factor authentication. <strong>This link expires in 24 hours.</strong></p>
+     ${emailButton("Verify Email &amp; Create Account", opts.activationLink)}
+     <table role="presentation" cellpadding="0" cellspacing="0" style="margin:24px 0 0;width:100%">
+       <tr><td style="background:#FFFBEB;border:1px solid #FDE68A;border-radius:6px;padding:12px 16px;font-size:13px;color:#92400E">
+         <strong>Security notice:</strong> If you did not expect this invitation, please disregard this email and do not click the link. Contact <a href="mailto:${BRAND.email}" style="color:#92400E">${BRAND.email}</a> if you believe this was sent in error.
+       </td></tr>
+     </table>`,
+    {
+      footerNote: "This is a one-time invitation link. It cannot be used more than once and expires in 24 hours.",
+      logoUrl,
+    },
+  );
+
+  const text = [
+    `You've been invited to AMCMS — AM Consulting & Hauling`,
+    "",
+    greeting.replace(/<[^>]+>/g, ""),
+    "",
+    `You have been invited to access the AM Consulting & Hauling management system (AMCMS) with the role: ${roleList}`,
+    "",
+    `Activate your account here (expires in 24 hours):`,
+    opts.activationLink,
+    "",
+    `Security notice: If you did not expect this invitation, disregard this email.`,
+    `Contact ${BRAND.email} if you believe this was sent in error.`,
+    "",
+    `${BRAND.name} · ${BRAND.address}`,
+  ].join("\n");
+
+  return { html, text };
 }
 
 export const e = escapeHtml;

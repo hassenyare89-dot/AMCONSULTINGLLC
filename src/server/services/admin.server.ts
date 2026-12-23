@@ -1,11 +1,13 @@
 import { z } from "zod";
 import { AppError } from "@/lib/shared/errors";
-import { canManageRole, isRole, ROLES, type Role } from "@/lib/shared/permissions";
+import { canManageRole, isRole, ROLE_LABELS, ROLES, type Role } from "@/lib/shared/permissions";
 import { sanitizeSearchTerm } from "@/lib/shared/resource-schema";
 import { audit } from "../audit.server";
 import { actorOf, can, requirePermission, type StaffContext } from "../authz.server";
 import { check, db } from "../db.server";
-import { emailButton, emailLayout, sendEmail } from "../email.server";
+import { invitationEmail, sendEmail, siteUrl } from "../email.server";
+import { query } from "../pg/pool.server";
+import { rateLimit } from "../ratelimit.server";
 import { notifyStaff } from "../notify.server";
 import { SETTINGS_DEFAULTS, getSetting, type SettingsShape } from "../settings.server";
 import { publishDueSections } from "./cms.server";
@@ -406,15 +408,27 @@ export async function exportReport(ctx: StaffContext, input: unknown) {
 // ---- users ----------------------------------------------------------------------------
 export async function listStaff(ctx: StaffContext) {
   requirePermission(ctx, "users.read");
-  const [roles, profiles] = await Promise.all([
-    db().from("user_roles").select("user_id,role"),
-    db()
-      .from("staff_profiles")
-      .select("user_id,email,full_name,title,phone,active,last_login_at,created_at"),
-  ]);
+  const { rows: profiles } = await query<{
+    user_id: string;
+    email: string;
+    full_name: string | null;
+    title: string | null;
+    phone: string | null;
+    active: boolean;
+    last_login_at: string | null;
+    created_at: string;
+    email_verified_at: string | null;
+  }>(
+    `SELECT sp.user_id, sp.email, sp.full_name, sp.title, sp.phone, sp.active,
+            sp.last_login_at, sp.created_at, u.email_verified_at
+       FROM public.staff_profiles sp
+       JOIN auth.users u ON u.id = sp.user_id`,
+    [],
+  );
+  const rolesResult = await db().from("user_roles").select("user_id,role");
   const byUser = new Map<string, Record<string, unknown> & { roles: string[] }>();
-  for (const p of profiles.data ?? []) byUser.set(p.user_id, { ...p, roles: [] });
-  for (const r of roles.data ?? []) {
+  for (const p of profiles) byUser.set(p.user_id, { ...p, roles: [] });
+  for (const r of (rolesResult.data ?? []) as { user_id: string; role: string }[]) {
     if (!byUser.has(r.user_id))
       byUser.set(r.user_id, { user_id: r.user_id, email: "(no profile)", active: true, roles: [] });
     byUser.get(r.user_id)!.roles.push(r.role);
@@ -442,6 +456,7 @@ export async function inviteStaff(ctx: StaffContext, input: unknown, request?: R
       throw new AppError("FORBIDDEN", `You can't grant the ${r} role.`);
   const email = p.email.toLowerCase();
   const { createInvite } = await import("../auth/service.server");
+  // createInvite throws CONFLICT if the user already has an active account.
   const invite = await createInvite(email, request);
   const userId = invite.userId;
   await db()
@@ -474,22 +489,222 @@ export async function inviteStaff(ctx: StaffContext, input: unknown, request?: R
     `Invited ${email} with roles ${roles.join(", ")}`,
     { roles },
   );
+  const origin = siteUrl(request);
+  const { html, text } = invitationEmail({
+    recipientName: p.fullName ?? null,
+    roles: roles.map((r) => ROLE_LABELS[r] ?? r),
+    activationLink: invite.link,
+    siteOrigin: origin,
+  });
   const sent = await sendEmail({
     to: email,
-    subject: "You've been invited to AMCMS",
+    subject: "You've been invited to AM Consulting & Hauling AMCMS",
     template: "auth.invite",
-    html: emailLayout(
-      "Your AMCMS account",
-      `<p style="color:#4B5563">You've been given access to the AM Consulting &amp; Hauling management system. Choose a password to activate your account. The link expires in 7 days.</p>${emailButton("Set your password", invite.link)}`,
-    ),
+    html,
+    text,
+    relatedType: "user",
+    relatedId: userId,
   });
-  // If email isn't configured, hand the one-time link to the inviting admin to deliver securely.
+  // Never return the invitation link in the response — requirement #13.
+  // If email delivery fails, the admin retries via the Resend Invitation button.
+  if (sent.status === "failed")
+    throw new AppError(
+      "NOT_CONFIGURED",
+      "The invitation was created but the email could not be delivered. Use Resend Invitation to try again.",
+    );
   return {
     userId,
-    invited: invite.created,
+    created: invite.created,
     emailed: sent.status === "sent",
-    inviteLink: sent.status === "sent" ? undefined : invite.link,
+    emailStatus: sent.status,
   };
+}
+
+export async function listInvitations(ctx: StaffContext) {
+  requirePermission(ctx, "users.read");
+  // Derive invitation status from auth tables + delivery events.
+  // Columns: user_id, email, full_name, title, roles, invite_status, token_expires_at,
+  //          email_verified, active, invited_by_name, last_delivery_status, delivery_at
+  const { rows } = await query<{
+    user_id: string;
+    email: string;
+    full_name: string | null;
+    title: string | null;
+    active: boolean;
+    email_verified: boolean;
+    has_password: boolean;
+    token_expires_at: string | null;
+    token_used: boolean;
+    invited_by_name: string | null;
+    last_delivery_status: string | null;
+    last_delivery_at: string | null;
+    provider_message_id: string | null;
+  }>(
+    `SELECT
+       sp.user_id,
+       sp.email,
+       sp.full_name,
+       sp.title,
+       sp.active,
+       (u.email_verified_at IS NOT NULL) AS email_verified,
+       (u.password_hash IS NOT NULL)     AS has_password,
+       t.expires_at                      AS token_expires_at,
+       (t.used_at IS NOT NULL)           AS token_used,
+       inv.full_name                     AS invited_by_name,
+       d.status                          AS last_delivery_status,
+       d.created_at                      AS last_delivery_at,
+       d.provider_message_id
+     FROM public.staff_profiles sp
+     JOIN auth.users u ON u.id = sp.user_id
+     LEFT JOIN LATERAL (
+       SELECT expires_at, used_at
+         FROM auth.one_time_tokens
+        WHERE user_id = sp.user_id AND purpose = 'invite'
+        ORDER BY created_at DESC
+        LIMIT 1
+     ) t ON true
+     LEFT JOIN public.staff_profiles inv ON inv.user_id = sp.invited_by
+     LEFT JOIN LATERAL (
+       SELECT status, created_at, provider_message_id
+         FROM public.notification_delivery_events
+        WHERE recipient = lower(sp.email) AND template = 'auth.invite'
+        ORDER BY created_at DESC
+        LIMIT 1
+     ) d ON true
+     WHERE (u.email_verified_at IS NULL OR u.password_hash IS NULL)
+        OR (t.expires_at IS NOT NULL AND t.used_at IS NULL AND t.expires_at > now())
+     ORDER BY sp.created_at DESC`,
+    [],
+  );
+  return rows.map((r) => ({
+    ...r,
+    inviteStatus: deriveInviteStatus(r),
+  }));
+}
+
+function deriveInviteStatus(r: {
+  email_verified: boolean;
+  has_password: boolean;
+  active: boolean;
+  token_expires_at: string | null;
+  token_used: boolean;
+  last_delivery_status: string | null;
+}): "active" | "verified" | "sent" | "pending" | "failed" | "expired" | "revoked" {
+  if (r.email_verified && r.has_password && r.active) return "active";
+  if (r.email_verified) return "verified";
+  // No active token
+  if (!r.token_expires_at) return "expired";
+  const expired = new Date(r.token_expires_at) <= new Date();
+  if (r.token_used && !r.email_verified) return expired ? "expired" : "revoked";
+  if (expired) return "expired";
+  // Active token exists
+  if (r.last_delivery_status === "sent") return "sent";
+  if (r.last_delivery_status === "failed") return "failed";
+  return "pending";
+}
+
+export async function resendInvitation(ctx: StaffContext, input: unknown, request?: Request) {
+  requirePermission(ctx, "users.manage");
+  const { userId } = z.object({ userId: uuid }).parse(input);
+  if (!(await rateLimit(`resend-invite:${userId}`, 3, 3600)))
+    throw new AppError("RATE_LIMITED", "Too many resend attempts. Wait an hour and try again.");
+  // Load user details
+  const { rows } = await query<{
+    email: string;
+    full_name: string | null;
+    email_verified_at: string | null;
+    password_hash: string | null;
+  }>(
+    `SELECT u.email, sp.full_name, u.email_verified_at, u.password_hash
+       FROM auth.users u
+       LEFT JOIN public.staff_profiles sp ON sp.user_id = u.id
+      WHERE u.id = $1`,
+    [userId],
+  );
+  const user = rows[0];
+  if (!user) throw new AppError("NOT_FOUND", "User not found.");
+  if (user.email_verified_at && user.password_hash)
+    throw new AppError("CONFLICT", "This user already has an active account.");
+  // Load their current roles
+  const rolesResult = await db().from("user_roles").select("role").eq("user_id", userId);
+  const roles = ((rolesResult.data ?? []) as { role: string }[])
+    .map((r) => r.role)
+    .filter(isRole) as Role[];
+  for (const r of roles)
+    if (!canManageRole(ctx.roles, r))
+      throw new AppError("FORBIDDEN", `You can't resend an invitation for the ${r} role.`);
+  const { createInvite } = await import("../auth/service.server");
+  const invite = await createInvite(user.email, request);
+  await audit(
+    actorOf(ctx),
+    "user.invite_resend",
+    "user",
+    userId,
+    `Resent invitation to ${user.email}`,
+  );
+  const origin = siteUrl(request);
+  const { html, text } = invitationEmail({
+    recipientName: user.full_name,
+    roles: roles.map((r) => ROLE_LABELS[r] ?? r),
+    activationLink: invite.link,
+    siteOrigin: origin,
+  });
+  const sent = await sendEmail({
+    to: user.email,
+    subject: "Your AMCMS invitation (resent)",
+    template: "auth.invite",
+    html,
+    text,
+    relatedType: "user",
+    relatedId: userId,
+  });
+  if (sent.status === "failed")
+    throw new AppError(
+      "NOT_CONFIGURED",
+      "The invitation was reissued but the email could not be delivered. Check your Resend configuration.",
+    );
+  return { emailed: sent.status === "sent", emailStatus: sent.status };
+}
+
+export async function revokeInvitation(ctx: StaffContext, input: unknown) {
+  requirePermission(ctx, "users.manage");
+  const { userId } = z.object({ userId: uuid }).parse(input);
+  const { rows } = await query<{ email: string; email_verified_at: string | null }>(
+    "SELECT u.email, u.email_verified_at FROM auth.users u WHERE u.id = $1",
+    [userId],
+  );
+  const user = rows[0];
+  if (!user) throw new AppError("NOT_FOUND", "User not found.");
+  if (user.email_verified_at)
+    throw new AppError("CONFLICT", "Cannot revoke — this user has already verified their email.");
+  const { revokeInvite } = await import("../auth/service.server");
+  await revokeInvite(userId);
+  await audit(
+    actorOf(ctx),
+    "user.invite_revoked",
+    "user",
+    userId,
+    `Revoked invitation for ${user.email}`,
+  );
+  return { ok: true };
+}
+
+export async function userDeliveryHistory(ctx: StaffContext, input: unknown) {
+  requirePermission(ctx, "users.read");
+  const { userId } = z.object({ userId: uuid }).parse(input);
+  const { rows } = await query<{ email: string }>(
+    "SELECT email FROM auth.users WHERE id = $1",
+    [userId],
+  );
+  const email = rows[0]?.email;
+  if (!email) throw new AppError("NOT_FOUND", "User not found.");
+  const result = await db()
+    .from("notification_delivery_events")
+    .select("template,subject,status,error,provider_message_id,created_at")
+    .eq("recipient", email.toLowerCase())
+    .order("created_at", { ascending: false })
+    .limit(50);
+  return { events: result.data ?? [] };
 }
 
 export async function setStaffRoles(ctx: StaffContext, input: unknown) {

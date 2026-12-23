@@ -7,7 +7,13 @@ const read = (k: string): string | undefined => {
 export const env = {
   resendApiKey: () => read("RESEND_API_KEY"),
   leadRecipient: () => read("LEAD_RECIPIENT_EMAIL") ?? "info@amconsultingllc.net",
-  mailFrom: () => read("LEAD_FROM_EMAIL") ?? '"AM Consulting & Hauling" <onboarding@resend.dev>',
+  mailFrom: () => {
+    const addr = read("LEAD_FROM_EMAIL");
+    if (!addr) return '"AM Consulting & Hauling" <onboarding@resend.dev>';
+    // If it already has a display name (<addr> form), use as-is.
+    if (addr.includes("<")) return addr;
+    return `"AM Consulting & Hauling" <${addr}>`;
+  },
   publicSiteUrl: () => read("PUBLIC_SITE_URL"),
   ipHashSalt: () => read("IP_HASH_SALT") ?? "amcms-default-salt-change-me",
   /** MFA is enforced for staff unless explicitly disabled (local development only). */
