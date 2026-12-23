@@ -1,0 +1,142 @@
+# AM Consulting LLC — Hostinger VPS production stack.
+#
+# This file replaces docker-compose.yml on the Hostinger VPS only.
+# The main difference: Caddy is REMOVED here because the existing
+# BuildersTech Caddy container already owns ports 80 and 443 on this server.
+# Instead, the app joins the shared `amcms_proxy` network so the
+# BuildersTech Caddy can route amconsultingllc.net traffic to it.
+#
+# One-time server setup: docs/HOSTINGER_DEPLOYMENT.md
+# Deployment: .github/workflows/deploy-hostinger.yml
+#
+# Services:
+#   db        — PostgreSQL 16, internal network only, never exposed to internet
+#   app       — Node.js SSR server, internal + proxy networks
+#   scheduler — nightly pg_dump + maintenance cron, internal network only
+#
+# Networks:
+#   backend     — db <-> app <-> scheduler (internal, no outbound)
+#   amcms_proxy — app <-> BuildersTech Caddy (external, pre-created)
+#
+# Usage:
+#   docker compose -f docker-compose.hostinger.yml --env-file .env \
+#     -p amconsultingllc up -d
+name: amconsultingllc
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_SUPERUSER_PASSWORD:?set POSTGRES_SUPERUSER_PASSWORD in .env}
+      POSTGRES_DB: postgres
+      APP_DB_USER: amcms
+      APP_DB_NAME: amcms
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:?set APP_DB_PASSWORD in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./db/platform/roles.sql:/amcms/roles.sql:ro
+      - ./deploy/postgres-init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d amcms"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+    networks: [backend]
+    # No `ports:` — the database is never exposed outside the Docker network.
+    # Docker writes iptables rules ahead of ufw; a published 5432 would be
+    # internet-reachable regardless of ufw rules. expose: is documentation only.
+    deploy:
+      resources:
+        limits:
+          memory: 512m
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+  app:
+    image: ${APP_IMAGE:?set APP_IMAGE in .env (e.g. ghcr.io/hassenyare89-dot/amconsultingllc:app-abc1234)}
+    init: true
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://amcms:${APP_DB_PASSWORD}@db:5432/amcms
+      AUTH_SECRET: ${AUTH_SECRET:?set AUTH_SECRET in .env}
+      IP_HASH_SALT: ${IP_HASH_SALT:?set IP_HASH_SALT in .env}
+      CRON_SECRET: ${CRON_SECRET:?set CRON_SECRET in .env}
+      PUBLIC_SITE_URL: ${PUBLIC_SITE_URL:?set PUBLIC_SITE_URL in .env}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      LEAD_RECIPIENT_EMAIL: ${LEAD_RECIPIENT_EMAIL:-}
+      LEAD_FROM_EMAIL: ${LEAD_FROM_EMAIL:-}
+      TURNSTILE_SECRET_KEY: ${TURNSTILE_SECRET_KEY:-}
+      AMCMS_REQUIRE_MFA: "true"
+      STORAGE_DIR: /data/storage
+    volumes:
+      - storage:/data/storage
+    # app is on both networks:
+    #   backend  — to reach the database
+    #   amcms_proxy — so the shared Caddy can reverse-proxy to it
+    networks: [backend, amcms_proxy]
+    deploy:
+      resources:
+        limits:
+          memory: 1g
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+  scheduler:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      CRON_SECRET: ${CRON_SECRET}
+      PGHOST: db
+      PGUSER: amcms
+      PGPASSWORD: ${APP_DB_PASSWORD}
+      PGDATABASE: amcms
+      BACKUP_KEEP_DAYS: ${BACKUP_KEEP_DAYS:-14}
+    volumes:
+      - ./deploy/scheduler.sh:/scheduler.sh:ro
+      - backups:/backups
+      - storage:/data/storage:ro
+    entrypoint: ["/bin/sh", "/scheduler.sh"]
+    networks: [backend]
+    deploy:
+      resources:
+        limits:
+          memory: 128m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  pgdata:
+  storage:
+  backups:
+
+networks:
+  # Internal network — no outbound internet routing. db/app/scheduler only.
+  backend:
+    internal: true
+
+  # Shared reverse-proxy network. Created once on the host:
+  #   docker network create amcms_proxy
+  # BuildersTech Caddy must also join it (one-time, see HOSTINGER_DEPLOYMENT.md):
+  #   docker network connect amcms_proxy builderstech-caddy-1
+  amcms_proxy:
+    external: true
+    name: amcms_proxy
