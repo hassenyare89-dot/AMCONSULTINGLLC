@@ -1,14 +1,13 @@
 #!/usr/bin/env bash
 # VPS-side deployment script. Called by GitHub Actions over SSH.
 #
-# Usage:
-#   ./deploy/deploy-vps.sh <image> [ghcr-username] [ghcr-token]
+# Usage (GitHub Actions calls this automatically):
+#   deploy-vps.sh <image> [ghcr-username]
 #
-# Arguments:
-#   <image>         Full image reference, e.g.:
-#                   ghcr.io/hassenyare89-dot/amconsultingllc:app-abc1234
-#   [ghcr-username] GitHub username for GHCR login (optional; skips login if absent)
-#   [ghcr-token]    Classic PAT with read:packages scope (optional)
+# GHCR token is read from stdin, not from positional arguments.
+# GitHub Actions pipes it like:
+#   printf '%s' "$GHCR_TOKEN" | ssh ... amcms-deploy@VPS \
+#     "/opt/amconsultingllc/deploy/deploy-vps.sh '<image>' '<ghcr-user>'"
 #
 # Docker commands are executed via the root-owned sudo wrapper
 # /usr/local/bin/amcms-deploy-run, which validates all inputs and
@@ -18,27 +17,27 @@ set -euo pipefail
 
 WRAPPER="sudo /usr/local/bin/amcms-deploy-run"
 DEPLOY_DIR="/opt/amconsultingllc"
-IMAGE="${1:?Usage: deploy-vps.sh <image> [ghcr-user] [ghcr-token]}"
+IMAGE="${1:?Usage: deploy-vps.sh <image> [ghcr-user]}"
 GHCR_USER="${2:-}"
-GHCR_TOKEN="${3:-}"
 ENV_FILE="$DEPLOY_DIR/.env"
 PREV_IMAGE_FILE="$DEPLOY_DIR/.previous_image"
 
 echo "[deploy] Target image: $IMAGE"
 
-# Validate image format before passing to the wrapper.
-# Wrapper also validates, but fail fast here with a clear message.
-if ! [[ "$IMAGE" =~ ^ghcr\.io/[a-z0-9][a-z0-9._-]*/amconsultingllc:app-[a-f0-9]{7,40}$ ]]; then
+# Validate image format: must be from the exact hassenyare89-dot/amconsultingllc package.
+if ! [[ "$IMAGE" =~ ^ghcr\.io/hassenyare89-dot/amconsultingllc:app-[a-f0-9]{7,40}$ ]]; then
   echo "[deploy] FATAL: image '$IMAGE' does not match expected format" >&2
-  echo "[deploy] Expected: ghcr.io/<owner>/amconsultingllc:app-<7-40 hex chars>" >&2
+  echo "[deploy] Expected: ghcr.io/hassenyare89-dot/amconsultingllc:app-<7-40 hex chars>" >&2
   exit 1
 fi
 
-# Validate deploy directory and env file (file ops run as amcms-deploy directly).
-[ -f "$DEPLOY_DIR/docker-compose.hostinger.yml" ] || {
-  echo "[deploy] FATAL: docker-compose.hostinger.yml not found — run setup-hostinger.sh first" >&2
-  exit 1
-}
+# Read GHCR token from stdin (never from positional args to avoid ps(1) exposure).
+GHCR_TOKEN=""
+if [ -n "$GHCR_USER" ]; then
+  IFS= read -r -t 10 GHCR_TOKEN || GHCR_TOKEN=""
+fi
+
+# Validate env file (file read as amcms-deploy directly).
 [ -f "$ENV_FILE" ] || {
   echo "[deploy] FATAL: $ENV_FILE not found — create it from .env.example first" >&2
   exit 1
@@ -50,12 +49,9 @@ if grep -q "^APP_IMAGE=" "$ENV_FILE" 2>/dev/null; then
   echo "[deploy] Previous image saved: $(cat "$PREV_IMAGE_FILE")"
 fi
 
-# Pull latest repository state (compose file, scheduler, postgres-init scripts).
-echo "[deploy] Pulling latest repository state..."
-cd "$DEPLOY_DIR"
-git fetch origin main
-git reset --hard origin/main
-echo "[deploy] Repository updated."
+# Sync repository (runs as root via wrapper; re-applies root ownership post-sync).
+echo "[deploy] Syncing repository via wrapper..."
+$WRAPPER repo-sync
 
 # Update APP_IMAGE in .env (file write as amcms-deploy who owns the file).
 if grep -q "^APP_IMAGE=" "$ENV_FILE"; then
@@ -65,10 +61,10 @@ else
 fi
 echo "[deploy] APP_IMAGE set to $IMAGE"
 
-# Authenticate to GHCR if credentials provided.
+# Authenticate to GHCR if credentials provided; token arrives via stdin.
 if [ -n "$GHCR_USER" ] && [ -n "$GHCR_TOKEN" ]; then
-  echo "[deploy] Logging in to ghcr.io via wrapper..."
-  $WRAPPER ghcr-login "$GHCR_USER" "$GHCR_TOKEN"
+  echo "[deploy] Logging in to ghcr.io via wrapper (token from stdin)..."
+  printf '%s' "$GHCR_TOKEN" | $WRAPPER ghcr-login "$GHCR_USER"
 fi
 
 # Pull the new image explicitly (fail fast before stopping anything).

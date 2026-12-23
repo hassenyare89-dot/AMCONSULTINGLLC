@@ -8,10 +8,12 @@
 # To roll back to a specific commit SHA:
 #   ./deploy/rollback-vps.sh ghcr.io/hassenyare89-dot/amconsultingllc:app-abc1234
 #
-# GHCR authentication:
-#   If the target image is not in the local Docker cache, authenticate first:
-#     sudo /usr/local/bin/amcms-deploy-run ghcr-login YOUR_GITHUB_USERNAME YOUR_CLASSIC_PAT
-#   The image is usually cached from the last deploy and does not need a fresh pull.
+# GHCR authentication (only needed if the target image is not in Docker cache):
+#   The image is usually cached from the last deploy. If you need to pull it fresh,
+#   pipe your classic PAT (read:packages) via stdin:
+#     printf '%s' "YOUR_CLASSIC_PAT" | \
+#       sudo /usr/local/bin/amcms-deploy-run ghcr-login YOUR_GITHUB_USERNAME
+#   Then run this script normally.
 #
 # Docker commands are executed via the root-owned sudo wrapper
 # /usr/local/bin/amcms-deploy-run. This script runs as amcms-deploy,
@@ -33,10 +35,10 @@ else
   TARGET_IMAGE="$(cat "$PREV_IMAGE_FILE")"
 fi
 
-# Validate image format before proceeding.
-if ! [[ "$TARGET_IMAGE" =~ ^ghcr\.io/[a-z0-9][a-z0-9._-]*/amconsultingllc:app-[a-f0-9]{7,40}$ ]]; then
+# Validate image format: must be from the exact hassenyare89-dot/amconsultingllc package.
+if ! [[ "$TARGET_IMAGE" =~ ^ghcr\.io/hassenyare89-dot/amconsultingllc:app-[a-f0-9]{7,40}$ ]]; then
   echo "[rollback] FATAL: image '$TARGET_IMAGE' does not match expected format" >&2
-  echo "[rollback] Expected: ghcr.io/<owner>/amconsultingllc:app-<7-40 hex chars>" >&2
+  echo "[rollback] Expected: ghcr.io/hassenyare89-dot/amconsultingllc:app-<7-40 hex chars>" >&2
   exit 1
 fi
 
